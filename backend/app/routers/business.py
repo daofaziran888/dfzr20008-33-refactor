@@ -7,15 +7,21 @@ from fastapi import APIRouter, HTTPException, Query
 
 from app.business import (
     agency_referral_to_care_plan,
+    apply_home_visit_followup,
     assign_device_to_elder,
     assign_volunteer,
     check_care_level_escalation,
+    close_home_visit,
     community_manager_dashboard,
+    confirm_health_check_writeback,
+    confirm_home_visit_writeback,
     determine_care_level,
     emergency_rescue_with_notify,
     evaluate_rehab_progress,
     health_manager_dashboard,
     link_health_file_to_elder,
+    list_followup_bookings,
+    list_writeback_receipts,
     nurse_dashboard,
     plan_meal_from_care,
     rate_clean_service,
@@ -24,6 +30,7 @@ from app.business import (
     record_mental_care_with_health,
     return_device,
     schedule_cleaning_from_care,
+    schedule_followup_from_check,
     schedule_health_check_from_file,
     schedule_home_visit_from_care_plan,
     schedule_medicine_from_health,
@@ -76,9 +83,36 @@ def api_visit_feedback(
     mental_state: str = Query(description="精神状态"),
     self_care: str = Query(description="生活自理"),
     abnormal_signs: str = Query(default="", description="异常体征"),
+    confirm: bool = Query(default=True, description="是否同步确认探访回写回执"),
 ) -> dict[str, Any]:
     """探访结果回写健康档案。"""
-    return visit_feedback_to_health(visit_id, health_file_id, mental_state, self_care, abnormal_signs)
+    return visit_feedback_to_health(
+        visit_id, health_file_id, mental_state, self_care, abnormal_signs, confirm)
+
+
+@router.post("/confirm-visit-writeback")
+def api_confirm_visit_writeback(visit_id: int) -> dict[str, Any]:
+    """补送上门探访回写回执（仅接受探访编号）。"""
+    return confirm_home_visit_writeback(visit_id)
+
+
+@router.post("/close-home-visit")
+def api_close_home_visit(visit_id: int) -> dict[str, Any]:
+    """核验探访回写回执后办理探访关单。"""
+    return close_home_visit(visit_id)
+
+
+@router.post("/apply-visit-followup")
+def api_apply_visit_followup(
+    visit_id: int,
+    visit_date: str = Query(description="随访日期"),
+    family_signed: bool = Query(description="家属是否签署到户申请"),
+    slot: str = Query(default="上午", description="随访时段"),
+    allow_defer: bool = Query(default=False, description="名额冲突时是否自动顺延"),
+) -> dict[str, Any]:
+    """凭探访回写回执和到户申请申领随访名额。"""
+    return apply_home_visit_followup(
+        visit_id, visit_date, family_signed, slot, allow_defer)
 
 
 # ============================================================================
@@ -158,9 +192,47 @@ def api_schedule_health_check(
 
 
 @router.post("/update-health-from-check")
-def api_update_health_from_check(check_id: int) -> dict[str, Any]:
+def api_update_health_from_check(
+    check_id: int,
+    confirm: bool = Query(default=True, description="是否同步确认体检回写回执"),
+) -> dict[str, Any]:
     """体检结果回写健康档案。"""
-    return update_health_from_check(check_id)
+    return update_health_from_check(check_id, confirm)
+
+
+@router.post("/confirm-check-writeback")
+def api_confirm_check_writeback(check_id: int) -> dict[str, Any]:
+    """补送体检完成回执（仅接受体检编号，不接受探访编号）。"""
+    return confirm_health_check_writeback(check_id)
+
+
+@router.post("/schedule-followup-from-check")
+def api_schedule_followup_from_check(
+    check_id: int,
+    visit_date: str = Query(description="复诊日期"),
+    slot: str = Query(default="上午", description="复诊时段"),
+    allow_defer: bool = Query(default=False, description="名额冲突时是否自动顺延"),
+) -> dict[str, Any]:
+    """凭已确认的体检回写回执安排下次复诊并申领当天随访名额。"""
+    return schedule_followup_from_check(check_id, visit_date, slot, allow_defer)
+
+
+@router.get("/writeback-receipts")
+def api_list_writeback_receipts(
+    health_file_id: int | None = Query(default=None, description="按健康档案筛选"),
+    source: str | None = Query(default=None, description="按来源筛选: health_check / home_visit"),
+    status: str | None = Query(default=None, description="按回执状态筛选: 在途 / 已确认"),
+) -> dict[str, Any]:
+    """查询档案回写回执台账。"""
+    return list_writeback_receipts(health_file_id, source, status)
+
+
+@router.get("/followup-bookings")
+def api_list_followup_bookings(
+    elder_id: int | None = Query(default=None, description="按老人筛选"),
+) -> dict[str, Any]:
+    """查询随访名额占用情况。"""
+    return list_followup_bookings(elder_id)
 
 
 # ============================================================================

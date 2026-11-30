@@ -9,6 +9,13 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.services.health_writeback import (
+    RECEIPT_CONFIRMED,
+    SOURCE_HEALTH_CHECK,
+    SOURCE_HOME_VISIT,
+    SOURCE_LABELS,
+    writeback_service,
+)
 from app.store import store
 
 # ============================================================================
@@ -136,21 +143,50 @@ def schedule_home_visit_from_care_plan(care_plan_id: int,
 
 def visit_feedback_to_health(visit_id: int, health_file_id: int,
                              mental_state: str, self_care: str,
-                             abnormal_signs: str) -> dict[str, Any]:
-    """上门探访结果回写健康档案。"""
+                             abnormal_signs: str,
+                             confirm: bool = True) -> dict[str, Any]:
+    """上门探访结果回写健康档案。
+
+    入口仍只核对探访侧对象与必填项（探访记录、健康档案、精神状态、生活自理）；
+    回写统一登记来源回执，confirm=False 时档案已变更但回执保持「在途」，
+    用于模拟来源端确认中断，迟到的确认可随后单独补送。
+    """
     visit = _find_by_id("home_visit", visit_id)
     hf = _find_by_id("health_file", health_file_id)
     if not visit or not hf:
         return {"ok": False, "message": "探访记录或健康档案不存在"}
 
+    # 探访入口保留各自的必填校核对象与条件；先校核后落数据，
+    # 必填缺失时探访记录与健康档案都不发生部分写入。
+    missing = [
+        name for name, value in (("精神状态", mental_state), ("生活自理", self_care))
+        if not str(value or "").strip()
+    ]
+    if missing:
+        return {"ok": False, "message": f"缺少探访必填字段：{'、'.join(missing)}"}
+
     visit["精神状态"] = mental_state
     visit["生活自理"] = self_care
     visit["异常体征"] = abnormal_signs
-    visit["pending"] = False
 
-    # 更新健康档案
-    old_bp = str(hf.get("血压记录", ""))
-    hf["血压记录"] = f"{old_bp} | 探访{visit_date_short(visit)}: BP{abnormal_signs}"
+    # 回写片段沿用原口径：探访结果只写血压记录，且仅在首次送档时追加，
+    # 同一探访记录重试不会重复写入。
+    fragment = f" | 探访{visit_date_short(visit)}: BP{abnormal_signs}"
+    receipt, created = writeback_service.register_writeback(
+        source=SOURCE_HOME_VISIT,
+        source_id=visit_id,
+        health_file_id=health_file_id,
+        elder_id=visit.get("关联老人ID"),
+        field="血压记录",
+        appended_text=fragment,
+    )
+    if created:
+        hf["血压记录"] = f"{hf.get('血压记录', '')}{fragment}"
+        if confirm:
+            writeback_service.confirm_writeback(SOURCE_HOME_VISIT, visit_id)
+            receipt = writeback_service.find_receipt(SOURCE_HOME_VISIT, visit_id)
+
+    visit["pending"] = receipt["status"] != RECEIPT_CONFIRMED
 
     # 趋势判断：连续 3 次探访异常则触发升级
     elder_visits = [
@@ -168,6 +204,9 @@ def visit_feedback_to_health(visit_id: int, health_file_id: int,
         "message": "探访结果已回写健康档案",
         "trend": trend,
         "visit_id": visit_id,
+        "receipt_id": receipt["id"],
+        "receipt_status": receipt["status"],
+        "duplicate": not created,
     }
 
 
@@ -406,8 +445,13 @@ def schedule_health_check_from_file(health_file_id: int, elder_id: int,
     return {"ok": True, "message": "已安排定期体检", "check_id": new_id, "entry": check}
 
 
-def update_health_from_check(check_id: int) -> dict[str, Any]:
-    """体检结果回写健康档案。"""
+def update_health_from_check(check_id: int, confirm: bool = True) -> dict[str, Any]:
+    """体检结果回写健康档案。
+
+    入口仍只核对体检侧对象（体检记录、其关联的健康档案）；回写统一登记来源
+    回执，confirm=False 时档案变更已落档但体检端确认中断（回执保持「在途」），
+    体检完成回执可随后通过确认接口补送。
+    """
     check = _find_by_id("health_check", check_id)
     if not check:
         return {"ok": False, "message": "体检记录不存在"}
@@ -420,13 +464,202 @@ def update_health_from_check(check_id: int) -> dict[str, Any]:
     if not hf:
         return {"ok": False, "message": "关联的健康档案不存在"}
 
+    # 回写片段沿用原口径：体检结果只追加到档案备注说明，先拼片段再登记回执，
+    # 同一笔体检重试时直接返回原回执，不会二次追加。
     findings = str(check.get("主要发现", ""))
     suggestion = str(check.get("复诊建议", ""))
-    old_findings = str(hf.get("备注说明", ""))
-    hf["备注说明"] = f"{old_findings} | 体检更新：{findings}，建议：{suggestion}"
-    check["pending"] = False
+    fragment = f" | 体检更新：{findings}，建议：{suggestion}"
+    receipt, created = writeback_service.register_writeback(
+        source=SOURCE_HEALTH_CHECK,
+        source_id=check_id,
+        health_file_id=hf_id,
+        elder_id=check.get("关联老人ID"),
+        field="备注说明",
+        appended_text=fragment,
+    )
+    if created:
+        hf["备注说明"] = f"{hf.get('备注说明', '')}{fragment}"
+        if confirm:
+            writeback_service.confirm_writeback(SOURCE_HEALTH_CHECK, check_id)
+            receipt = writeback_service.find_receipt(SOURCE_HEALTH_CHECK, check_id)
 
-    return {"ok": True, "message": "体检结果已回写健康档案"}
+    check["pending"] = receipt["status"] != RECEIPT_CONFIRMED
+
+    return {
+        "ok": True,
+        "message": "体检结果已回写健康档案",
+        "check_id": check_id,
+        "receipt_id": receipt["id"],
+        "receipt_status": receipt["status"],
+        "duplicate": not created,
+    }
+
+
+# ============================================================================
+# 回写回执确认与随访名额（体检/探访共用，来源各自校核）
+# ============================================================================
+
+def confirm_health_check_writeback(check_id: int) -> dict[str, Any]:
+    """补送体检完成回执：仅接受体检来源编号，探访编号不能用于体检确认。"""
+    receipt, message = writeback_service.confirm_writeback(
+        SOURCE_HEALTH_CHECK, check_id)
+    if receipt is None:
+        return {"ok": False, "message": message}
+    check = _find_by_id("health_check", check_id)
+    if check is not None:
+        check["pending"] = False
+    return {
+        "ok": True,
+        "message": message,
+        "check_id": check_id,
+        "receipt_id": receipt["id"],
+        "receipt_status": receipt["status"],
+    }
+
+
+def confirm_home_visit_writeback(visit_id: int) -> dict[str, Any]:
+    """补送探访回写回执：仅接受探访来源编号。"""
+    receipt, message = writeback_service.confirm_writeback(
+        SOURCE_HOME_VISIT, visit_id)
+    if receipt is None:
+        return {"ok": False, "message": message}
+    visit = _find_by_id("home_visit", visit_id)
+    if visit is not None:
+        visit["pending"] = False
+    return {
+        "ok": True,
+        "message": message,
+        "visit_id": visit_id,
+        "receipt_id": receipt["id"],
+        "receipt_status": receipt["status"],
+    }
+
+
+def close_home_visit(visit_id: int) -> dict[str, Any]:
+    """办理探访关单：必须核验本次探访自身的回写回执已确认。
+
+    体检的在途回写不会被当作探访已归档；探访编号若被体检回执占用同样校核失败。
+    """
+    visit = _find_by_id("home_visit", visit_id)
+    if not visit:
+        return {"ok": False, "message": "探访记录不存在"}
+
+    receipt, message = writeback_service.require_confirmed(
+        SOURCE_HOME_VISIT, visit_id, action="办理探访关单")
+    if receipt is None:
+        return {"ok": False, "message": message}
+
+    visit["status"] = "已确认"
+    visit["pending"] = False
+    return {
+        "ok": True,
+        "message": f"探访记录 {visit_id} 回写回执已核验，探访关单完成",
+        "visit_id": visit_id,
+        "receipt_id": receipt["id"],
+    }
+
+
+def schedule_followup_from_check(check_id: int, visit_date: str,
+                                 slot: str = "上午",
+                                 allow_defer: bool = False) -> dict[str, Any]:
+    """用体检的原来源处理回执确定下次复诊能否排期并申领当天随访名额。
+
+    条件：体检回写回执已确认、医生签过复诊建议（复诊建议非空）。
+    同一老人当天仅一次随访，被占用时返回下一可用时段或自动顺延。
+    """
+    check = _find_by_id("health_check", check_id)
+    if not check:
+        return {"ok": False, "message": "体检记录不存在"}
+
+    receipt, message = writeback_service.require_confirmed(
+        SOURCE_HEALTH_CHECK, check_id, action="安排下次复诊")
+    if receipt is None:
+        return {"ok": False, "message": message}
+
+    suggestion = str(check.get("复诊建议", "")).strip()
+    if not suggestion:
+        return {
+            "ok": False,
+            "message": f"体检记录 {check_id} 缺少医生签署的复诊建议，不能安排复诊",
+        }
+
+    elder_id = check.get("关联老人ID")
+    if not elder_id:
+        return {"ok": False, "message": "体检记录未关联老人，无法申领随访名额"}
+
+    result = writeback_service.reserve_followup_slot(
+        elder_id=elder_id,
+        slot_date_text=visit_date,
+        source=SOURCE_HEALTH_CHECK,
+        source_id=check_id,
+        receipt=receipt,
+        slot=slot,
+        allow_defer=allow_defer,
+    )
+    if result["ok"]:
+        result["message"] = f"复诊排期成功：{result['message']}"
+        result["followup_type"] = "复诊"
+    return result
+
+
+def apply_home_visit_followup(visit_id: int, visit_date: str,
+                              family_signed: bool = False,
+                              slot: str = "上午",
+                              allow_defer: bool = False) -> dict[str, Any]:
+    """凭探访的回写回执与家属签署的到户申请申领随访名额。
+
+    条件：探访回写回执已确认、家属已签到户申请。随访名额与复诊共用同一额度，
+    同一老人当天仅一次，先到先得，另一来源顺延到下个时段。
+    """
+    visit = _find_by_id("home_visit", visit_id)
+    if not visit:
+        return {"ok": False, "message": "探访记录不存在"}
+
+    receipt, message = writeback_service.require_confirmed(
+        SOURCE_HOME_VISIT, visit_id, action="预约到户随访")
+    if receipt is None:
+        return {"ok": False, "message": message}
+
+    if not family_signed:
+        return {
+            "ok": False,
+            "message": f"探访记录 {visit_id} 缺少家属签署的到户申请，不能预约到户随访",
+        }
+
+    elder_id = visit.get("关联老人ID")
+    if not elder_id:
+        return {"ok": False, "message": "探访记录未关联老人，无法申领随访名额"}
+
+    result = writeback_service.reserve_followup_slot(
+        elder_id=elder_id,
+        slot_date_text=visit_date,
+        source=SOURCE_HOME_VISIT,
+        source_id=visit_id,
+        receipt=receipt,
+        slot=slot,
+        allow_defer=allow_defer,
+    )
+    if result["ok"]:
+        result["message"] = f"到户随访已受理：{result['message']}"
+        result["followup_type"] = "到户"
+    return result
+
+
+def list_writeback_receipts(health_file_id: int | None = None,
+                            source: str | None = None,
+                            status: str | None = None) -> dict[str, Any]:
+    """查询档案回写回执台账，供来源端核对实际归档状态。"""
+    if source is not None and source not in SOURCE_LABELS:
+        return {"ok": False, "message": f"未知回写来源：{source}"}
+    receipts = writeback_service.list_receipts(
+        health_file_id=health_file_id, source=source, status=status)
+    return {"ok": True, "total": len(receipts), "items": receipts}
+
+
+def list_followup_bookings(elder_id: int | None = None) -> dict[str, Any]:
+    """查询随访名额占用情况。"""
+    bookings = writeback_service.list_bookings(elder_id=elder_id)
+    return {"ok": True, "total": len(bookings), "items": bookings}
 
 
 # ============================================================================

@@ -77,3 +77,25 @@ npm run dev
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
 
+## 健康档案回写与来源回执
+
+上门探访（`/api/business/visit-feedback-to-health`）与定期体检
+（`/api/business/update-health-from-check`）仍是两个独立入口，各自保留原字段、
+必填校核与写回口径（探访写`血压记录`，体检写`备注说明`），共用的来源回执校核
+收拢在 `app/services/health_writeback.py`：
+
+- 每次回写先登记「在途」回执，来源端确认后变「已确认」；`confirm=false` 可模拟
+  档案已变更但确认中断，迟到回执由 `confirm-visit-writeback` /
+  `confirm-check-writeback` 补送。
+- 回执按来源类型 + 来源编号匹配：体检关联不接受探访编号，探访关单
+  （`close-home-visit`）必须核验本次探访自身的已确认回执。
+- 同一来源记录重试返回原回执（`duplicate=true`），不会重复追加档案内容。
+- 随访名额（老人 + 日期唯一）：仅已确认回执可申领，复诊
+  （`schedule-followup-from-check`，需医生复诊建议）与到户
+  （`apply-visit-followup`，需家属签署到户申请）先到先得，冲突时另一项顺延到
+  下一可用时段（`allow_defer=true`），同一回执不能重复占用名额。
+- 回执与名额存于 store 内部表（`_writeback_receipt`、`_followup_booking`），
+  不计入 18 个业务模块，也不写入档案行，既有非结构化备注显示不变。
+- 回执与名额可分别通过 `GET /api/business/writeback-receipts`、
+  `GET /api/business/followup-bookings` 查询核对。
+
